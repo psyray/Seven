@@ -248,6 +248,30 @@ function nPastDaysFromSinceMs(sinceMs, minPastDays = 1) {
 	return Math.min(90, Math.max(floorDays, Math.ceil(msBack / 86400000)))
 }
 
+/**
+ * HTB's team/activity cache is unreliable per `n_past_days` value: some windows
+ * are served empty or stale while neighbouring ones are fresh (2026-11: `n_past_days=2`
+ * returned 0 entries while 1/3/7/31 all included the same recent own). Query several
+ * windows and merge them locally instead of trusting a single bucket.
+ */
+const ACTIVITY_WINDOW_DAYS = [1, 3, 7]
+const ACTIVITY_KNOWN_EMPTY_WINDOWS = new Set([2])
+
+function activityWindowDays(neededDays) {
+	const windows = new Set([neededDays, ...ACTIVITY_WINDOW_DAYS])
+	for (const emptyWindow of ACTIVITY_KNOWN_EMPTY_WINDOWS) {
+		windows.delete(emptyWindow)
+	}
+	if (!windows.size) windows.add(neededDays)
+	return [...windows].sort((a, b) => a - b)
+}
+
+function activityEntryKey(entry) {
+	const uid = entry?.user?.id ?? entry?.user_id ?? ""
+	const at = entry?.date || entry?.created_at || entry?.updated_at || ""
+	return [uid, entry?.object_type, entry?.name, entry?.type, entry?.flag_title || "", at].join("|")
+}
+
 function isOptionalMemberProfilePath(endpointPath) {
 	return OPTIONAL_MEMBER_PROFILE_PATH_PREFIXES.some(prefix => endpointPath.startsWith(prefix))
 }
@@ -267,24 +291,47 @@ function optionalGetEndpointFallback(endpointPath) {
 	return null
 }
 
-function teamActivityItemToMemberEntry(entry) {
-	const objectType = String(entry.object_type || "").toLowerCase()
-	if (!objectType || !entry.name) return null
+function teamActivityEntryDate(entry) {
+	if (entry?.created_at) return entry.created_at
+	const raw = entry?.date || null
+	if (!raw) return null
+	if (/^\d{4}-\d{2}-\d{2}T/.test(raw)) return raw
+	const parsed = Date.parse(String(raw).replace(/(\d)(st|nd|rd|th)/i, "$1"))
+	return Number.isFinite(parsed) ? new Date(parsed).toISOString() : raw
+}
+
+/**
+ * Normalize an activity item into a `member.activity` entry.
+ * `team/activity` items carry `object_type`/`name`, while `machine/activity` and
+ * `challenge/activity` items only carry `created_at`/`user_id`/`type` (plus `blood_type`).
+ * Pass `target` for the latter so the entry matches the cached target.
+ */
+function teamActivityItemToMemberEntry(entry, target = null) {
+	const objectType = String(entry?.object_type || target?.type || "").toLowerCase()
+	const name = entry?.name || target?.name
+	if (!objectType || !name) return null
 	let ownType = entry.type || objectType
 	if (objectType === "machine") {
 		ownType = String(entry.type || "").toLowerCase() === "root" ? "root" : "user"
+	} else if (objectType === "challenge") {
+		ownType = "challenge"
 	}
+	const firstBlood = Boolean(
+		entry.first_blood
+		|| entry.blood_type
+		|| (objectType === "challenge" && String(entry.type || "").toLowerCase() === "blood")
+	)
 	return {
-		date: entry.date,
+		date: teamActivityEntryDate(entry),
 		date_diff: entry.date_diff || null,
 		object_type: objectType,
 		type: ownType,
-		name: entry.name,
-		id: entry.id ?? null,
+		name,
+		id: entry.id ?? target?.id ?? null,
 		flag_title: entry.flag_title || null,
-		points: entry.points || 0,
-		first_blood: Boolean(entry.first_blood),
-		machine_avatar: entry.machine_avatar || null,
+		points: entry.points || target?.points || 0,
+		first_blood: firstBlood,
+		machine_avatar: entry.machine_avatar || target?.avatar || null,
 	}
 }
 
@@ -767,7 +814,7 @@ class HtbApiConnector {
 		try {
 			return await this._htbApiGetOnce(endpointPath, parseText, options)
 		} catch (error) {
-			if ([400, 401, 403].includes(error.status) && isOptionalGetEndpoint(endpointPath)) {
+			if (error.status === 404 && isOptionalGetEndpoint(endpointPath)) {
 				this.logOptionalGetEndpointOnce(endpointPath, error.status)
 				const fallback = optionalGetEndpointFallback(endpointPath)
 				if (fallback != null) return fallback
@@ -863,7 +910,7 @@ class HtbApiConnector {
 					const optionalError = response.status >= 400
 						&& (
 							((response.status === 404 || response.status === 400) && isOptionalMemberProfilePath(endpointPath))
-							|| ((response.status === 404 || response.status === 400) && isOptionalGetEndpoint(endpointPath))
+							|| (response.status === 404 && isOptionalGetEndpoint(endpointPath))
 						)
 
 					if (!optionalError) {
@@ -1416,20 +1463,49 @@ class HtbApiConnector {
 	}
 
 	/**
-	 * Preferred Pusher fallback: single team/activity call (HTB removed per-user profile/activity in June 2026).
-	 * `n_past_days=1` is served stale by HTB (it omitted owns that `n_past_days=2` and `3` already returned),
-	 * so the fallback always asks for at least 2 days and filters locally.
+	 * Preferred Pusher fallback: team/activity calls (HTB removed per-user profile/activity in June 2026).
+	 * HTB serves some `n_past_days` windows empty or stale (`n_past_days=2` was empty while 1/3/7/31
+	 * all returned the same own), so several windows are merged and filtered locally.
 	 * @param {number} teamId
 	 * @param {number|null} sinceMs
-	 * @param {{ minPastDays?: number }} [options]
+	 * @param {{ minPastDays?: number, pastDayWindows?: number[] }} [options]
 	 */
-	async getRecentTeamActivityForFallback(teamId, sinceMs = null, { minPastDays = 2 } = {}) {
-		const items = await this.getRecentTeamActivity(teamId, sinceMs, { minPastDays })
+	async getRecentTeamActivityForFallback(teamId, sinceMs = null, { minPastDays = 2, pastDayWindows = null } = {}) {
+		const neededDays = sinceMs ? nPastDaysFromSinceMs(sinceMs, minPastDays) : Math.max(1, minPastDays)
+		const windows = (pastDayWindows && pastDayWindows.length) ? pastDayWindows : activityWindowDays(neededDays)
+		const merged = new Map()
+		const scanned = []
+		const errors = []
+
+		for (const nPastDays of windows) {
+			try {
+				const res = await this.getTeamActivity(teamId, { nPastDays })
+				const items = extractTeamActivityItems(res)
+				for (const entry of items) {
+					const key = activityEntryKey(entry)
+					if (!merged.has(key)) merged.set(key, entry)
+				}
+				scanned.push({ nPastDays, count: items.length })
+			} catch (error) {
+				errors.push(error)
+				if ([401, 403].includes(error.status)) throw error
+				log.warn("Team activity window failed", {
+					teamId,
+					nPastDays,
+					status: error.status,
+					message: error.message,
+				})
+			}
+		}
+
+		if (!scanned.length && errors.length) throw errors[errors.length - 1]
+
 		const mapped = []
-		for (const entry of items) {
+		for (const entry of merged.values()) {
 			const uid = entry.user?.id ?? entry.user_id
 			if (!uid) continue
 			const ts = parseActivityTimestamp(entry)
+			if (sinceMs && !(Number.isFinite(ts) && ts > sinceMs)) continue
 			mapped.push({
 				...entry,
 				user_id: Number(uid),
@@ -1437,6 +1513,13 @@ class HtbApiConnector {
 				_activityTs: Number.isFinite(ts) ? ts : Date.now(),
 			})
 		}
+
+		log.info("Team activity scan", {
+			teamId,
+			windows: scanned,
+			rawCount: merged.size,
+			keptCount: mapped.length,
+		})
 		return mapped.sort((a, b) => b._activityTs - a._activityTs)
 	}
 
@@ -1522,7 +1605,7 @@ class HtbApiConnector {
 			for (const item of items) {
 				const uid = Number(item.user?.id ?? item.user_id)
 				if (!memberSet.has(uid)) continue
-				const entry = teamActivityItemToMemberEntry(item)
+				const entry = teamActivityItemToMemberEntry(item, target)
 				if (entry) mapped.push({ uid, entry })
 			}
 			return mapped

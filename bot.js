@@ -1229,7 +1229,7 @@ async function captainTeamActivitySync(message, parameters = {}) {
 			const stats = await NOTIFICATION_ROUTER.executeActivitySilentSync(diff.items)
 			await SEND.human(
 				message,
-				`Silent sync complete: **${stats.synced}** recorded (cache + DB), **${stats.failed}** failed, **${stats.skipped}** skipped.`,
+				`Silent sync complete (last ${diff.stats.days} days): **${stats.synced}** recorded (cache + DB), **${stats.failed}** failed, **${stats.skipped}** skipped.`,
 				true
 			)
 			return
@@ -1251,9 +1251,10 @@ async function captainTeamActivitySync(message, parameters = {}) {
 		))
 		const stats = await NOTIFICATION_ROUTER.executeActivityPublish(items)
 		const label = mode === "publishAll" ? "Publish-all" : "Publish"
+		const scopeLabel = `last ${diff.stats.days} days${mode === "publish" ? `, most recent ${publishLimit}` : ""}`
 		await SEND.human(
 			message,
-			`${label} complete: **${stats.announced}** posted to announce channel, **${stats.failed}** failed, **${stats.skipped}** skipped.`,
+			`${label} complete (${scopeLabel}): **${stats.announced}** posted to announce channel, **${stats.failed}** failed, **${stats.skipped}** skipped.`,
 			true
 		)
 	} catch (error) {

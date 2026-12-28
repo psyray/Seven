@@ -1228,7 +1228,13 @@ class HtbEmbeds {
 		}
 		const scopeLabel = mode === "silent" ? "not yet recorded" : "not yet posted to announce channel"
 		const lines = []
-		if (!stats.missing) {
+		if (!stats.missing && !stats.total) {
+			lines.push(
+				`_HTB returned no team activity for the last ${days} days._`,
+				"The `team/activity` window may be empty or stale. Retry with a wider window:",
+				`\`team activity sync${mode === "silent" ? "" : " publish"} ${mode === "silent" ? "30" : "5 30"}\``
+			)
+		} else if (!stats.missing) {
 			lines.push(`_No missing owns ${scopeLabel} in the last ${days} days._`)
 		} else {
 			const publishing = stats.publishing ? ` · **${stats.publishing}** to publish now` : ""
