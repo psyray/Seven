@@ -144,7 +144,7 @@ Table `seven_notification_events`: Pusher/fallback event log (see [pusher-events
 
 - `user/profile/progress/endgame/`, `user/profile/progress/machines/os/` — 404 when no progress
 
-`team/activity/` may return 401 with OAuth — treated as optional empty (one WARN per process).
+`team/activity/` is only treated as optional on **404**. A 400/401/403 now surfaces as an error (the fallback logs it and `team activity sync` reports `api_unavailable`) instead of silently returning no activity.
 
 ## Member activity sources
 
@@ -162,6 +162,8 @@ Blood counts in member embeds use basic profile fields, not the removed bloods l
 When Pusher is unhealthy, `NotificationRouter` polls:
 
 - **Primary:** `GET team/activity/{teamId}?n_past_days=N` via `getRecentTeamActivityForFallback()` (includes `user.id` per entry)
+
+HTB's per-`n_past_days` cache is unreliable: `n_past_days=1` has been served stale, and in November 2026 `n_past_days=2` returned an empty list while 1/3/7/31 all contained the same recent own. The connector therefore queries a union of windows (`n_past_days=1`, `3`, `7`, plus the requested day count), merges and deduplicates the payloads, then filters locally on the timestamp. `n_past_days=2` is skipped. A log line `Team activity scan` reports the windows, raw payload size and kept count for every poll.
 
 Used for catch-up after sustained Pusher disconnect (≥15s) and periodic fallback (`PUSHER_FALLBACK_POLL_MS`, **always active**). Live owns still come primarily from Pusher (`helpers/pusher-htb.js`).
 

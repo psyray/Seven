@@ -30,6 +30,10 @@ const PUSHER_DISCONNECT_ALERT_MS = 60000
  * Already announced owns are filtered by ownAnnouncementKey, so re-scanning is safe.
  */
 const FALLBACK_LOOKBACK_MS = 24 * 60 * 60 * 1000
+/** Retry owns that failed to announce (target cache miss, Discord hiccup, …). */
+const FALLBACK_RETRY_MAX_MS = 48 * 60 * 60 * 1000
+const FALLBACK_RETRY_MAX_ATTEMPTS = 3
+const FALLBACK_RETRY_MAX_ENTRIES = 200
 
 class NotificationRouter {
 	/**
@@ -55,6 +59,8 @@ class NotificationRouter {
 		this.lastEvents = []
 		this.pusherState = "unknown"
 		this.fallbackWatermark = Date.now()
+		/** Owns that failed to announce — retried on the next poll, independent of the watermark. */
+		this.fallbackRetry = new Map()
 		this.cacheDebounceTimer = null
 		this.fallbackPollTimer = null
 		this.launchDebounce = new Set()
@@ -720,37 +726,68 @@ class NotificationRouter {
 		let announced = 0
 		let skipped = 0
 		let failed = 0
+		let retried = 0
 		// Oldest first: the watermark advances with each processed event, so consuming the
 		// newest-first API payload as-is makes every older own of the same batch look
 		// already processed (a user flag five seconds before its root was silently dropped).
 		const ordered = [...items].sort((a, b) => (a._activityTs || 0) - (b._activityTs || 0))
+		const candidates = []
+		for (const entry of this.fallbackRetry.values()) {
+			if (Date.now() - entry.time <= FALLBACK_RETRY_MAX_MS) {
+				candidates.push({ normalized: entry, isRetry: true })
+			}
+		}
 		for (const item of ordered) {
-			const uid = item.user_id
-			const normalized = this.normalizeMemberActivityItem(item, uid)
-			if (!normalized || !this.isTeamMember(normalized.uid)) {
+			const normalized = this.normalizeMemberActivityItem(item, item.user_id)
+			if (normalized) candidates.push({ normalized, isRetry: false })
+		}
+		// Deduplicate retries against fresh API items (fresh data wins, retry flag is kept).
+		const byKey = new Map()
+		for (const candidate of candidates) {
+			const key = this.ownAnnouncementKey(candidate.normalized)
+			const prev = byKey.get(key)
+			byKey.set(key, prev
+				? { normalized: candidate.normalized, isRetry: prev.isRetry || candidate.isRetry }
+				: candidate)
+		}
+		const queue = [...byKey.values()].sort((a, b) => a.normalized.time - b.normalized.time)
+
+		for (const { normalized, isRetry } of queue) {
+			const key = this.ownAnnouncementKey(normalized)
+			if (!this.isTeamMember(normalized.uid)) {
 				skipped++
+				this.fallbackRetry.delete(key)
 				continue
 			}
-			if (!this.shouldProcessFallbackActivity(normalized)) {
+			if (this.isOwnAlreadyAnnounced(normalized) || (!isRetry && !this.shouldProcessFallbackActivity(normalized))) {
 				skipped++
+				this.fallbackRetry.delete(key)
 				continue
 			}
+			if (isRetry) retried++
 			const result = await this.handleOwnEvent(normalized)
-			this.fallbackWatermark = Math.max(this.fallbackWatermark, normalized.time)
 			if (result?.ok) {
 				announced++
+				this.fallbackRetry.delete(key)
+				this.fallbackWatermark = Math.max(this.fallbackWatermark, normalized.time)
 			} else {
 				failed++
+				// Keep retryable failures out of the watermark: a later success must not bury them.
+				const attempts = (normalized._retryAttempts || 0) + 1
+				if (attempts <= FALLBACK_RETRY_MAX_ATTEMPTS && this.fallbackRetry.size < FALLBACK_RETRY_MAX_ENTRIES) {
+					this.fallbackRetry.set(key, { ...normalized, _retryAttempts: attempts })
+				}
 				log.warn("Fallback own not announced", {
 					uid: normalized.uid,
 					type: normalized.type,
 					target: normalized.target,
 					flag: normalized.flag,
 					reason: result?.reason || "unknown",
+					attempts,
 				})
 			}
 		}
-		return { announced, skipped, failed, total: items.length }
+		return { announced, skipped, failed, retried, total: items.length }
 	}
 
 	async catchUpRecentActivity() {
